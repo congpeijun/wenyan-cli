@@ -6,12 +6,20 @@ import { configDir, publishToWechatDraft, publishImageTextToWechatDraft } from "
 import multer from "multer";
 import { WechatPublishResponse } from "@wenyan-md/core/wechat";
 import { resolveApiKey } from "../api-key.js";
+import {
+    loadWechatAccounts,
+    loadWenyanConfig,
+    resolveWechatAccount,
+    WechatAccount,
+} from "../wechat-config.js";
 
 export interface ServeOptions {
     port?: number;
     version?: string;
     apiKey?: string;
     apiKeyFile?: string;
+    configFile?: string;
+    appId?: string;
 }
 
 interface RenderRequest {
@@ -22,6 +30,9 @@ interface RenderRequest {
     macStyle?: boolean;
     footnote?: boolean;
     appId?: string;
+    appid?: string;
+    app_id?: string;
+    wechat_app_id?: string;
 }
 
 class AppError extends Error {
@@ -35,7 +46,17 @@ const UPLOAD_TTL_MS = 10 * 60 * 1000; // 10 minutes
 export const UPLOAD_DIR = path.join(configDir, "uploads");
 
 export async function serveCommand(options: ServeOptions) {
-    const apiKey = await resolveApiKey(options);
+    const config = options.configFile ? await loadWenyanConfig(options.configFile) : undefined;
+    const apiKey = await resolveApiKey(
+        options.apiKey !== undefined || options.apiKeyFile !== undefined
+            ? { apiKey: options.apiKey, apiKeyFile: options.apiKeyFile }
+            : { apiKey: config?.apiKey, apiKeyFile: config?.apiKeyFile },
+    );
+    const accounts =
+        config && config.accounts.length > 0 ? config.accounts : await loadWechatAccounts();
+    if (options.appId && accounts.length > 0) {
+        resolveWechatAccount(accounts, options.appId);
+    }
 
     // 确保临时目录存在
     await fs.mkdir(UPLOAD_DIR, { recursive: true });
@@ -46,7 +67,7 @@ export async function serveCommand(options: ServeOptions) {
     setInterval(cleanupOldUploads, UPLOAD_TTL_MS).unref();
 
     const app = express();
-    const port = options.port || 3000;
+    const port = options.port ?? config?.port ?? 3000;
     const auth = createAuthHandler({ apiKey });
 
     app.use(express.json({ limit: "10mb" }));
@@ -152,6 +173,28 @@ export async function serveCommand(options: ServeOptions) {
             });
         }
 
+        const rawAppIdSelector = body.appId ?? body.appid ?? body.app_id ?? body.wechat_app_id;
+        if (rawAppIdSelector !== undefined && typeof rawAppIdSelector !== "string") {
+            throw new AppError("appId 必须是字符串");
+        }
+        const appIdSelector = rawAppIdSelector?.trim() || options.appId;
+
+        let publishOptions: { appId?: string; appSecret?: string };
+        if (accounts.length > 0) {
+            let account: WechatAccount;
+            try {
+                account = resolveWechatAccount(accounts, appIdSelector);
+            } catch (error) {
+                throw new AppError(error instanceof Error ? error.message : String(error));
+            }
+            publishOptions = {
+                appId: account.appId,
+                appSecret: account.appSecret,
+            };
+        } else {
+            publishOptions = { appId: appIdSelector };
+        }
+
         let data: WechatPublishResponse;
         try {
             if (gzhContent.image_list && gzhContent.image_list.length > 0) {
@@ -164,9 +207,7 @@ export async function serveCommand(options: ServeOptions) {
                         cover: gzhContent.cover,
                         author: gzhContent.author,
                     },
-                    {
-                        appId: body.appId,
-                    },
+                    publishOptions,
                 );
             } else {
                 // 普通图文文章
@@ -182,9 +223,7 @@ export async function serveCommand(options: ServeOptions) {
                         need_open_comment: gzhContent.need_open_comment,
                         only_fans_can_comment: gzhContent.only_fans_can_comment,
                     },
-                    {
-                        appId: body.appId,
-                    },
+                    publishOptions,
                 );
             }
         } catch (err) {
@@ -228,6 +267,14 @@ export async function serveCommand(options: ServeOptions) {
             console.log(`鉴权探针：http://localhost:${port}/verify`);
             console.log(`发布接口：POST http://localhost:${port}/publish`);
             console.log(`上传接口：POST http://localhost:${port}/upload`);
+            if (accounts.length > 0) {
+                const available = accounts
+                    .map((account) => (account.alias ? `${account.appId} (别名: ${account.alias})` : account.appId))
+                    .join(", ");
+                console.log(`已加载公众号凭据：${available}`);
+            } else {
+                console.log("尚未加载公众号凭据，请通过 --config、环境变量或 credential 命令配置。");
+            }
         });
 
         server.on("error", (err: any) => {

@@ -73,6 +73,44 @@ describe("serve.ts", () => {
         });
     }
 
+    async function uploadArticleJson(article: unknown): Promise<string> {
+        const boundary = "----testarticleupload";
+        const body = [
+            `--${boundary}`,
+            `Content-Disposition: form-data; name="file"; filename="article.json"`,
+            `Content-Type: application/json`,
+            "",
+            JSON.stringify(article),
+            `--${boundary}--`,
+        ].join("\r\n");
+
+        const uploadRes = await makeRequest("POST", "/upload", {
+            headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+            body,
+        });
+        assert.equal(uploadRes.statusCode, 200);
+        return uploadRes.body.data.fileId;
+    }
+
+    async function uploadImageFile(): Promise<string> {
+        const boundary = "----testimageupload";
+        const body = [
+            `--${boundary}`,
+            `Content-Disposition: form-data; name="file"; filename="cover.png"`,
+            `Content-Type: image/png`,
+            "",
+            "fake-image-content",
+            `--${boundary}--`,
+        ].join("\r\n");
+
+        const uploadRes = await makeRequest("POST", "/upload", {
+            headers: { "Content-Type": `multipart/form-data; boundary=${boundary}` },
+            body,
+        });
+        assert.equal(uploadRes.statusCode, 200);
+        return uploadRes.body.data.fileId;
+    }
+
     describe("Health Check", () => {
         it("should return health status", async () => {
             // 启动服务器（mock 控制台输出）
@@ -188,6 +226,40 @@ describe("serve.ts", () => {
             serverProcess = serveCommand({ port: testPort, apiKey: testApiKey, apiKeyFile: "/run/secrets/api-key" });
 
             await assert.rejects(serverProcess, /--api-key 和 --api-key-file 不能同时使用/);
+        });
+
+        it("should read port and apiKey from the JSON config file", async () => {
+            mock.method(console, "log", mock.fn());
+            const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "wenyan-serve-auth-config-"));
+            const configFile = path.join(tempDir, "wenyan.json");
+            await fs.writeFile(
+                configFile,
+                JSON.stringify({
+                    port: testPort,
+                    apiKey: "config-api-key",
+                    wechat: {
+                        "wx-app-1": { appSecret: "secret-1" },
+                    },
+                }),
+                "utf8",
+            );
+
+            try {
+                serverProcess = serveCommand({ configFile });
+                baseUrl = `http://localhost:${testPort}`;
+                await new Promise((resolve) => setTimeout(resolve, 200));
+
+                const unauthorized = await makeRequest("GET", "/verify");
+                assert.equal(unauthorized.statusCode, 401);
+
+                const authorized = await makeRequest("GET", "/verify", {
+                    headers: { "x-api-key": "config-api-key" },
+                });
+                assert.equal(authorized.statusCode, 200);
+                assert.equal(authorized.body.success, true);
+            } finally {
+                await fs.rm(tempDir, { recursive: true, force: true });
+            }
         });
     });
 
@@ -377,6 +449,206 @@ describe("serve.ts", () => {
                 } else {
                     process.env.WECHAT_APP_SECRET = previousAppSecret;
                 }
+            }
+        });
+
+        it("should select the account by appId or alias from a JSON config file", async () => {
+            mock.method(console, "log", mock.fn());
+            const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "wenyan-serve-config-"));
+            const configFile = path.join(tempDir, "wenyan.json");
+            await fs.writeFile(
+                configFile,
+                JSON.stringify({
+                    wechat: {
+                        "wx-app-1": { appSecret: "secret-1", alias: "main" },
+                        "wx-app-2": { appSecret: "secret-2", alias: "dev" },
+                    },
+                }),
+                "utf8",
+            );
+
+            try {
+                const publishModule = await import("@wenyan-md/core/publish");
+                const tokenMock = mock.method(
+                    publishModule.WechatPublisher.prototype,
+                    "getAccessTokenWithCache",
+                    async () => "mock-access-token",
+                );
+                mock.method(publishModule.WechatPublisher.prototype, "uploadImage", async () => ({
+                    media_id: "mock-upload-media-id",
+                    url: "https://mmbiz.qpic.cn/mock-uploaded-image",
+                }));
+                mock.method(
+                    publishModule.WechatPublisher.prototype,
+                    "publishToDraft",
+                    async () => ({ media_id: "mock-media-id-123" }),
+                );
+
+                serverProcess = serveCommand({ port: testPort, configFile });
+                baseUrl = `http://localhost:${testPort}`;
+                await new Promise((resolve) => setTimeout(resolve, 200));
+
+                const imageFileId = await uploadImageFile();
+                const fileId = await uploadArticleJson({
+                    title: "多账号测试文章",
+                    content: "<p>测试内容</p>",
+                    cover: `asset://${imageFileId}`,
+                });
+
+                const byAlias = await makeRequest("POST", "/publish", {
+                    body: { fileId, appId: "dev" },
+                });
+                assert.equal(byAlias.statusCode, 200, JSON.stringify(byAlias.body));
+                assert.deepEqual(tokenMock.mock.calls[0].arguments, ["wx-app-2", "secret-2"]);
+
+                const byAppId = await makeRequest("POST", "/publish", {
+                    body: { fileId, appId: "wx-app-1" },
+                });
+                assert.equal(byAppId.statusCode, 200, JSON.stringify(byAppId.body));
+                assert.deepEqual(tokenMock.mock.calls[1].arguments, ["wx-app-1", "secret-1"]);
+
+                const missingAppId = await makeRequest("POST", "/publish", {
+                    body: { fileId },
+                });
+                assert.equal(missingAppId.statusCode, 400);
+                assert.ok(missingAppId.body.desc.includes("存在多个公众号凭据"));
+
+                const unknownAppId = await makeRequest("POST", "/publish", {
+                    body: { fileId, appId: "missing-account" },
+                });
+                assert.equal(unknownAppId.statusCode, 400);
+                assert.ok(unknownAppId.body.desc.includes("未能找到 AppID 或别名"));
+            } finally {
+                await fs.rm(tempDir, { recursive: true, force: true });
+            }
+        });
+
+        it("should automatically use the only configured account when appId is omitted", async () => {
+            mock.method(console, "log", mock.fn());
+            const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "wenyan-serve-single-"));
+            const configFile = path.join(tempDir, "wenyan.json");
+            await fs.writeFile(
+                configFile,
+                JSON.stringify({
+                    wechat: {
+                        "only-app": { appSecret: "only-secret", alias: "only" },
+                    },
+                }),
+                "utf8",
+            );
+
+            try {
+                const publishModule = await import("@wenyan-md/core/publish");
+                const tokenMock = mock.method(
+                    publishModule.WechatPublisher.prototype,
+                    "getAccessTokenWithCache",
+                    async () => "mock-access-token",
+                );
+                mock.method(publishModule.WechatPublisher.prototype, "uploadImage", async () => ({
+                    media_id: "mock-upload-media-id",
+                    url: "https://mmbiz.qpic.cn/mock-uploaded-image",
+                }));
+                mock.method(
+                    publishModule.WechatPublisher.prototype,
+                    "publishToDraft",
+                    async () => ({ media_id: "mock-media-id-123" }),
+                );
+
+                serverProcess = serveCommand({ port: testPort, configFile });
+                baseUrl = `http://localhost:${testPort}`;
+                await new Promise((resolve) => setTimeout(resolve, 200));
+
+                const imageFileId = await uploadImageFile();
+                const fileId = await uploadArticleJson({
+                    title: "单账号测试文章",
+                    content: "<p>测试内容</p>",
+                    cover: `asset://${imageFileId}`,
+                });
+
+                const publishRes = await makeRequest("POST", "/publish", {
+                    body: { fileId },
+                });
+                assert.equal(publishRes.statusCode, 200, JSON.stringify(publishRes.body));
+                assert.deepEqual(tokenMock.mock.calls[0].arguments, ["only-app", "only-secret"]);
+            } finally {
+                await fs.rm(tempDir, { recursive: true, force: true });
+            }
+        });
+
+        it("should use the serve --app-id as the default account when request omits appId", async () => {
+            mock.method(console, "log", mock.fn());
+            const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "wenyan-serve-default-app-"));
+            const configFile = path.join(tempDir, "wenyan.json");
+            await fs.writeFile(
+                configFile,
+                JSON.stringify({
+                    wechat: {
+                        "wx-app-1": { appSecret: "secret-1", alias: "main" },
+                        "wx-app-2": { appSecret: "secret-2", alias: "dev" },
+                    },
+                }),
+                "utf8",
+            );
+
+            try {
+                const publishModule = await import("@wenyan-md/core/publish");
+                const tokenMock = mock.method(
+                    publishModule.WechatPublisher.prototype,
+                    "getAccessTokenWithCache",
+                    async () => "mock-access-token",
+                );
+                mock.method(publishModule.WechatPublisher.prototype, "uploadImage", async () => ({
+                    media_id: "mock-upload-media-id",
+                    url: "https://mmbiz.qpic.cn/mock-uploaded-image",
+                }));
+                mock.method(
+                    publishModule.WechatPublisher.prototype,
+                    "publishToDraft",
+                    async () => ({ media_id: "mock-media-id-123" }),
+                );
+
+                serverProcess = serveCommand({ port: testPort, configFile, appId: "dev" });
+                baseUrl = `http://localhost:${testPort}`;
+                await new Promise((resolve) => setTimeout(resolve, 200));
+
+                const imageFileId = await uploadImageFile();
+                const fileId = await uploadArticleJson({
+                    title: "默认账号测试文章",
+                    content: "<p>测试内容</p>",
+                    cover: `asset://${imageFileId}`,
+                });
+
+                const publishRes = await makeRequest("POST", "/publish", {
+                    body: { fileId },
+                });
+                assert.equal(publishRes.statusCode, 200, JSON.stringify(publishRes.body));
+                assert.deepEqual(tokenMock.mock.calls[0].arguments, ["wx-app-2", "secret-2"]);
+            } finally {
+                await fs.rm(tempDir, { recursive: true, force: true });
+            }
+        });
+
+        it("should reject an unknown serve --app-id before starting", async () => {
+            mock.method(console, "log", mock.fn());
+            const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "wenyan-serve-bad-app-"));
+            const configFile = path.join(tempDir, "wenyan.json");
+            await fs.writeFile(
+                configFile,
+                JSON.stringify({
+                    wechat: {
+                        "wx-app-1": { appSecret: "secret-1", alias: "main" },
+                    },
+                }),
+                "utf8",
+            );
+
+            try {
+                await assert.rejects(
+                    serveCommand({ port: testPort, configFile, appId: "missing" }),
+                    /未能找到 AppID 或别名/,
+                );
+            } finally {
+                await fs.rm(tempDir, { recursive: true, force: true });
             }
         });
 

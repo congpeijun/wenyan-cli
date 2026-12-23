@@ -67,10 +67,18 @@ wenyan serve --port 8080 --api-key-file /run/secrets/wenyan-api-key
 | 参数           | 简写 | 说明                                                                  | 必填 | 默认值 |
 | ---------------- | ---- | --------------------------------------------------------------------- | ---- | ------ |
 | --port           | -    | 指定服务端口                                                          | 否   | 3000   |
+| --config         | -    | 指定 JSON 配置文件路径（可配置多个公众号、端口、API Key 等）              | 否   | -      |
+| --app-id         | -    | 默认公众号 AppID 或别名；当 `/publish` 请求未传 `appId` 时使用           | 否   | -      |
 | --api-key        | -    | 直接设置全局 API 密钥（开启鉴权），客户端请求需携带 `x-api-key` 头         | 否   | -      |
 | --api-key-file   | -    | 从文件读取全局 API 密钥；生产环境推荐使用                              | 否   | -      |
 
 `--api-key` 和 `--api-key-file` 不能同时使用。使用 `--api-key-file` 时，文件内容会去除首尾空白；文件不可读或内容为空时，Server 将拒绝启动，不会退化为无鉴权模式。
+
+`--config` 指定的配置文件也可以使用环境变量 `WENYAN_CONFIG` 设置：
+
+```bash
+WENYAN_CONFIG=/etc/wenyan/config.json wenyan serve
+```
 
 ## 环境变量设置
 
@@ -81,7 +89,7 @@ export WECHAT_APP_ID=xxx
 export WECHAT_APP_SECRET=xxx
 ```
 
-这样在调用`publish`接口时就无需传递`wechat_app_id`和`wechat_app_secret`参数。
+这样在调用 `publish` 接口时就无需传递 `appId` 参数。多公众号场景请参考下面的“多公众号配置（进阶）”。
 
 ## API 接口设计
 
@@ -130,7 +138,8 @@ curl -X POST http://localhost:3000/publish \
     "fileId": "550e8400-e29b-41d4-a716-446655440000.md",
     "theme": "default",
     "highlight": "solarized-light",
-    "macStyle": true
+    "macStyle": true,
+    "appId": "main"
   }'
 ```
 
@@ -163,4 +172,65 @@ Server 模式完全支持图片消息（小绿书）发布。发布流程如下�
 
 ## 多公众号配置（进阶）
 
-TODO
+Server 模式支持同时管理多个公众号。推荐使用 JSON 配置文件：
+
+```json
+{
+  "port": 3000,
+  "apiKey": "your-server-api-key",
+  "wechat": {
+    "wx1111111111111111": {
+      "appSecret": "your-app-secret-1",
+      "alias": "main"
+    },
+    "wx2222222222222222": {
+      "appSecret": "your-app-secret-2",
+      "alias": "dev"
+    }
+  }
+}
+```
+
+启动 Server：
+
+```bash
+wenyan serve --config /etc/wenyan/config.json
+```
+
+### 配置优先级
+
+- 命令行参数（`--port`、`--api-key`、`--api-key-file`）优先于配置文件中的同名字段。
+- 配置文件中的 `wechat`（或 `accounts`）包含公众号凭据时，Server 使用配置文件中的账号；否则回退到环境变量 `WECHAT_APP_ID` / `WECHAT_APP_SECRET` 和默认的 `credential.json`。
+- 配置文件中的 `apiKeyFile` 如果是相对路径，则相对于配置文件所在目录解析。
+- 配置文件支持 `port`、`apiKey`、`apiKeyFile` 和 `wechat` 字段。`wechat` 可以是 `AppID -> { appSecret, alias }` 映射，也可以是 `accounts` 数组，具体格式参考 [credential 文档](credential.md)。
+- 修改配置文件后需要重启 Server 使新配置生效。
+
+### 通过 appId 选择公众号
+
+调用 `/publish` 时，在请求体中传入 `appId` 即可选择对应公众号。`appId` 可以是 AppID，也可以是配置中的别名：
+
+```bash
+curl -X POST http://localhost:3000/publish \
+  -H "x-api-key: your-server-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "fileId": "550e8400-e29b-41d4-a716-446655440000.json",
+    "appId": "main"
+  }'
+```
+
+- 只配置了一个公众号时，可以省略 `appId`。
+- 配置了多个公众号但请求中未提供 `appId`，且未设置 `--app-id` 默认账号时，接口返回 `400`，并提示可用的 AppID/别名。
+- 如果启动 Server 时指定了 `--app-id`，请求中未提供 `appId` 时会使用该默认账号；请求中的 `appId` 优先。
+- 请求中的 `appId` 不存在时，接口返回 `400`。
+- 为兼容旧调用，也支持 `app_id` 和 `wechat_app_id` 字段，但推荐统一使用 `appId`。
+- AppSecret 只保存在 Server 端配置中，客户端请求不需要也不应该传递 AppSecret。
+
+客户端 CLI 只需传入 `--app-id`，Server 会自动完成映射：
+
+```bash
+wenyan publish -f article.md \
+  --server https://api.example.com \
+  --api-key-file ~/.config/wenyan/server-api-key \
+  --app-id main
+```

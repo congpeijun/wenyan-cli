@@ -221,7 +221,8 @@ Server 模式同样支持小绿书发布。CLI 会自动检测 `image_list`，�
 | --custom-theme | -c | 自定义主题 CSS（本地或 URL） | 否  | -               |
 | --no-mac-style | -  | 禁用代码块 Mac 风格       | 否  | 启用              |
 | --no-footnote  | -  | 禁用脚注转换             | 否  | 启用              |
-| --app-id       | -  | 需要发布的公众号 AppId   | 否  | -               |
+| --app-id       | -  | 需要发布的公众号 AppID 或别名 | 否  | -               |
+| --config       | -  | 指定 JSON 配置文件路径（支持多公众号和默认 Server 配置） | 否  | -               |
 | --server       | -  | Wenyan Server 地址   | 否  | -               |
 | --api-key      | -  | Server API Key     | 否² | -               |
 | --api-key-file | -  | 从文件读取 Server API Key | 否² | -               |
@@ -238,6 +239,8 @@ Server 模式同样支持小绿书发布。CLI 会自动检测 `image_list`，�
 * 直接传入 Markdown 内容
 
 ² 仅在指定 `--server` 时生效；`--api-key` 和 `--api-key-file` 不能同时使用。
+
+`--config` 也可以通过环境变量 `WENYAN_CONFIG` 指定。配置文件格式及多公众号配置方式见 [credential 文档](credential.md)。
 
 ### 代理配置说明
 `--proxy` 支持 HTTP/HTTPS/SOCKS4/SOCKS5 代理，也可通过环境变量配置，代理会作用于所有微信 API 调用与图片上传。
@@ -346,6 +349,48 @@ wenyan publish \
   --api-key-file ~/.config/wenyan/server-api-key
 ```
 
+### 使用 JSON 配置文件发布多个公众号
+
+当需要发布到多个公众号时，可以准备一个 JSON 配置文件：
+
+```json
+{
+  "server": "https://api.example.com",
+  "apiKeyFile": "server-api-key",
+  "wechat": {
+    "wx1111111111111111": {
+      "appSecret": "your-app-secret-1",
+      "alias": "main"
+    },
+    "wx2222222222222222": {
+      "appSecret": "your-app-secret-2",
+      "alias": "dev"
+    }
+  }
+}
+```
+
+本地发布时指定账号：
+
+```bash
+wenyan publish -f article.md --config ./wenyan.json --app-id main
+```
+
+Server 模式同样可以通过 `--app-id` 选择服务端配置的公众号：
+
+```bash
+wenyan publish -f article.md \
+  --config ./wenyan.json \
+  --app-id dev
+```
+
+说明：
+
+* `appId` 可以是 AppID，也可以是配置文件中的 `alias`。
+* 配置文件中只有一个公众号时，可以省略 `--app-id`。
+* 配置文件中的 `server`、`apiKey`、`apiKeyFile` 可作为命令行参数的默认值，命令行参数优先。
+* 本地发布使用配置文件中的 `wechat`/`accounts` 凭据；Server 模式由 Server 端根据请求中的 `appId` 选择凭据。
+
 ## 常见问题
 
 ### 图片上传失败
@@ -367,18 +412,17 @@ wenyan publish \
 
 ### 发布失败：invalid appid or secret
 
-请检查环境变量中是否存在如下配置：
+请检查以下任意一种凭据配置是否正确：
 
-```bash
-WECHAT_APP_ID
-WECHAT_APP_SECRET
-```
+- 环境变量 `WECHAT_APP_ID` / `WECHAT_APP_SECRET`（单公众号）
+- `--config` 指定的 JSON 配置文件中的 `wechat` / `accounts`
+- 默认的 `credential.json`
 
 > [!NOTE]
 >
 > `--env-file` 可指定自定义环境变量文件。
 
-如果配置了多公众号发布，使用`wenyan credential -l`命令，查看凭据中是否正确配置了`AppId`和`AppSecret`。
+如果配置了多公众号发布，使用 `wenyan credential --list`（或 `--config <path>`）查看已配置的 AppID 和别名；使用 `wenyan credential -l` 查看默认凭据文件路径。
 
 ## 相关命令
 

@@ -119,6 +119,18 @@ WECHAT_APP_ID=xxx
 WECHAT_APP_SECRET=yyy
 ```
 
+For multiple WeChat accounts, mount a JSON config file and point `WENYAN_CONFIG` to it:
+
+```bash
+docker run --rm \
+  -e WENYAN_CONFIG=/config/wenyan.json \
+  -v $(pwd)/wenyan.json:/config/wenyan.json:ro \
+  caol64/wenyan-cli \
+  publish -f ./article.md --app-id main
+```
+
+The config file format is documented in [docs/credential.md](docs/credential.md).
+
 ## Image Details
 
 -   Entrypoint: `wenyan`
@@ -132,10 +144,13 @@ Deploy on a cloud server with fixed IP to solve WeChat API whitelist requirement
 ```bash
 docker run -d --name wenyan-server \
   -p 3000:3000 \
-  --env-file .env \
+  -e WENYAN_CONFIG=/config/wenyan.json \
+  -v $(pwd)/wenyan.json:/config/wenyan.json:ro \
   caol64/wenyan-cli \
   serve --port 3000
 ```
+
+In server mode, pass `appId` in the `/publish` request body (or `--app-id` from the CLI) to select the corresponding account from the config file.
 
 Then call the REST API from your local machine:
 
